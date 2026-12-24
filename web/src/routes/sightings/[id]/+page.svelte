@@ -13,6 +13,8 @@
 	import SafetyAckModal from '$lib/components/SafetyAckModal.svelte';
 	import PoisonousWarningModal from '$lib/components/PoisonousWarningModal.svelte';
 	import PhotoImg from '$lib/components/PhotoImg.svelte';
+	import { UploadQueue } from '$lib/uploadQueue.svelte';
+	import UploadTile from '$lib/components/UploadTile.svelte';
 	import CameraCapture from '$lib/components/CameraCapture.svelte';
 	import { IS_APP } from '$lib/api/deviceToken';
 	import { hasAcknowledgedSafety, acknowledgeSafety } from '$lib/identificationAck';
@@ -34,8 +36,13 @@
 	let renderError = $state<string | null>(null);
 
 	let galleryInput: HTMLInputElement | undefined = $state();
-	let uploadingPhoto = $state(false);
-	let uploadError = $state<string | null>(null);
+	// Each photo starts uploading as soon as it's picked. A finished tile stays
+	// until the refreshed sighting contains the real photo.
+	const uploads = new UploadQueue(
+		(file, callbacks) => uploadPhoto(sightingId, file, callbacks),
+		() => void refreshSilently()
+	);
+	const uploadError = $derived(uploads.items.find((i) => i.status === 'failed')?.error ?? null);
 
 	let cameraOpen = $state(false);
 	let cameraUnavailableMessage = $state<string | null>(null);
@@ -88,6 +95,10 @@
 	async function refreshSilently() {
 		try {
 			detail = await getSightingDetail(sightingId);
+			const saved = new Set(detail.photos.map((p) => p.id));
+			for (const item of [...uploads.items]) {
+				if (item.photoId !== null && saved.has(item.photoId)) uploads.remove(item.id);
+			}
 		} catch {
 			// Best-effort background refresh; the "Try again" button on a real
 			// load failure (loadError) is the path for persistent errors, this
@@ -131,37 +142,18 @@
 
 	onDestroy(() => {
 		if (pollTimer) clearInterval(pollTimer);
+		uploads.clear();
 	});
 
 	$effect(() => {
 		void load();
 	});
 
-	/** Uploads every file sequentially (one `uploadPhoto` call after another —
-	 * each upload triggers a full identification LLM call server-side, so
-	 * sequential keeps load predictable), then refreshes the detail view
-	 * exactly once at the end rather than once per file. */
-	async function uploadFiles(files: File[]) {
-		if (files.length === 0 || !detail) return;
-		uploadingPhoto = true;
-		uploadError = null;
-		try {
-			for (const file of files) {
-				await uploadPhoto(detail.sighting.id, file);
-			}
-			await load();
-		} catch (err) {
-			uploadError = err instanceof ApiError ? err.message : 'Could not upload that photo.';
-		} finally {
-			uploadingPhoto = false;
-		}
-	}
-
-	async function onAddPhoto(e: Event) {
+	function onAddPhoto(e: Event) {
 		const input = e.currentTarget as HTMLInputElement;
 		const files = input.files ? Array.from(input.files) : [];
 		input.value = '';
-		await uploadFiles(files);
+		uploads.add(files);
 	}
 
 	// See the matching comment in sightings/new/+page.svelte: there is no
@@ -174,9 +166,9 @@
 		cameraOpen = true;
 	}
 
-	async function onCameraDone(files: File[]) {
+	function onCameraDone(files: File[]) {
 		cameraOpen = false;
-		await uploadFiles(files);
+		uploads.add(files);
 	}
 
 	function onCameraCancel() {
@@ -255,6 +247,14 @@
 						<PhotoImg photoId={photo.id} alt="Specimen photo" class="thumb-img" />
 					</button>
 				{/each}
+				{#each uploads.items as item (item.id)}
+					<UploadTile
+						{item}
+						disabled={item.status === 'done'}
+						onremove={() => uploads.remove(item.id)}
+						onretry={() => uploads.retry(item.id)}
+					/>
+				{/each}
 			</div>
 			<!-- Gallery/file picker. Also the web build's fallback when
 			     getUserMedia is unavailable/denied. -->
@@ -268,22 +268,14 @@
 			/>
 			<div class="capture-actions">
 				{#if !IS_APP}
-					<button class="btn" disabled={uploadingPhoto} onclick={openCamera}>
-						📷 Take a photo
-					</button>
-					<button
-						class="btn secondary"
-						disabled={uploadingPhoto}
-						onclick={() => galleryInput?.click()}
-					>
-						{uploadingPhoto ? 'Uploading…' : '🖼️ Choose photo(s)'}
+					<button class="btn" onclick={openCamera}> 📷 Take a photo </button>
+					<button class="btn secondary" onclick={() => galleryInput?.click()}>
+						🖼️ Choose photo(s)
 					</button>
 				{:else}
 					<!-- No in-app camera on Android today — one honest action: take the
 					     photo with your camera app, then pick it here. -->
-					<button class="btn" disabled={uploadingPhoto} onclick={() => galleryInput?.click()}>
-						{uploadingPhoto ? 'Uploading…' : '📷 Add photo(s)'}
-					</button>
+					<button class="btn" onclick={() => galleryInput?.click()}> 📷 Add photo(s) </button>
 				{/if}
 			</div>
 			{#if cameraUnavailableMessage}

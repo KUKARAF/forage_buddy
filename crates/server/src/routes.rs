@@ -27,6 +27,10 @@ const BODY_LIMIT_HEADROOM_BYTES: usize = 1024 * 1024;
 /// tens of seconds, so this is generous.
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(120);
 
+/// Timeout for the routes that receive photo bytes. It covers sending the
+/// body, so it has to fit a full-size photo over a poor mobile connection.
+const UPLOAD_TIMEOUT: Duration = Duration::from_secs(15 * 60);
+
 /// Ceiling on concurrently-processed REST requests.
 const MAX_CONCURRENT_REQUESTS: usize = 256;
 
@@ -47,6 +51,13 @@ pub fn build(state: AppState) -> Router {
             StatusCode::REQUEST_TIMEOUT,
             REQUEST_TIMEOUT,
         ))
+        // Merged after the layer above, so only this longer timeout applies.
+        .merge(
+            photos::upload_router().layer(TimeoutLayer::with_status_code(
+                StatusCode::REQUEST_TIMEOUT,
+                UPLOAD_TIMEOUT,
+            )),
+        )
         .layer(DefaultBodyLimit::max(max_body_bytes))
         .layer(GlobalConcurrencyLimitLayer::new(MAX_CONCURRENT_REQUESTS));
 

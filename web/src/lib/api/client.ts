@@ -53,7 +53,10 @@ function authHeaders(): Record<string, string> {
 // error instead. `AbortSignal.timeout`/`AbortSignal.any` are both
 // well-supported in current browsers and Android WebView.
 const DEFAULT_TIMEOUT_MS = 20_000;
-const UPLOAD_TIMEOUT_MS = 60_000;
+// Uploads have no total time limit: a big photo on a weak signal may need
+// minutes and is fine as long as bytes keep moving. They're only given up on
+// when nothing has moved for this long.
+const UPLOAD_STALL_TIMEOUT_MS = 45_000;
 // Identification calls out to an LLM and can legitimately take tens of
 // seconds; the backend's own request timeout (routes.rs) is 120s, so the
 // client timeout is set a bit above that rather than racing it.
@@ -297,9 +300,11 @@ export interface CreateSightingInput {
 	place_label?: string;
 	observed_at: string;
 	notes?: string;
+	/** Ids from `uploadStagedPhoto`, in display order; attached atomically. */
+	staged_photo_ids?: string[];
 }
 
-/** POST /api/sightings — create a sighting (no photo yet; upload separately). */
+/** POST /api/sightings — create a sighting, attaching any staged photos. */
 export function createSighting(
 	input: CreateSightingInput,
 	options?: RequestOptions
@@ -347,62 +352,120 @@ export function patchSighting(
 	);
 }
 
+export interface UploadCallbacks {
+	/** Fraction of the request body sent so far, 0..1. */
+	onprogress?: (fraction: number) => void;
+	signal?: AbortSignal;
+}
+
+/** Multipart photo upload over XMLHttpRequest, because `fetch` can't report
+ * upload progress. */
+function postPhoto<TResponse>(
+	path: string,
+	file: File,
+	{ onprogress, signal }: UploadCallbacks
+): Promise<TResponse> {
+	return new Promise((resolve, reject) => {
+		const form = new FormData();
+		form.append('photo', file, file.name);
+
+		const xhr = new XMLHttpRequest();
+		let stallTimer: ReturnType<typeof setTimeout> | undefined;
+		let stalled = false;
+		const resetStallTimer = () => {
+			clearTimeout(stallTimer);
+			stallTimer = setTimeout(() => {
+				stalled = true;
+				xhr.abort();
+			}, UPLOAD_STALL_TIMEOUT_MS);
+		};
+		const onabort = () => xhr.abort();
+
+		xhr.upload.onprogress = (e) => {
+			resetStallTimer();
+			if (e.lengthComputable && e.total > 0) onprogress?.(e.loaded / e.total);
+		};
+		xhr.upload.onload = () => {
+			resetStallTimer();
+			onprogress?.(1);
+		};
+		xhr.onloadend = () => {
+			clearTimeout(stallTimer);
+			signal?.removeEventListener('abort', onabort);
+
+			if (xhr.status === 0) {
+				const message = stalled
+					? 'Upload stalled — check your connection and try again.'
+					: signal?.aborted
+						? 'Upload cancelled.'
+						: 'Network error while uploading the photo.';
+				reject(new ApiError(message, 0));
+				return;
+			}
+			let payload: unknown;
+			try {
+				payload = JSON.parse(xhr.responseText);
+			} catch {
+				payload = undefined;
+			}
+			if (xhr.status >= 200 && xhr.status < 300 && payload !== undefined) {
+				resolve(payload as TResponse);
+				return;
+			}
+			const message =
+				payload && typeof payload === 'object' && 'message' in payload
+					? String(payload.message)
+					: `Request failed with status ${xhr.status}`;
+			reject(new ApiError(message, xhr.status, payload));
+		};
+
+		xhr.open('POST', `${API_BASE_URL}${path}`);
+		xhr.withCredentials = true;
+		xhr.setRequestHeader('Accept', 'application/json');
+		for (const [name, value] of Object.entries(authHeaders())) xhr.setRequestHeader(name, value);
+		signal?.addEventListener('abort', onabort);
+		resetStallTimer();
+		xhr.send(form);
+	});
+}
+
 /**
- * POST /api/sightings/{id}/photos — multipart upload, field name `photo`.
- * `takenAt` is an optional RFC3339 string (defaults server-side to upload
- * time); `lat`/`lon` optionally override the sighting's own location if the
- * user moved between shots. Triggers identification server-side after
- * commit (fire-and-forget on the backend) — callers should refetch the
- * sighting detail after a short delay (or let the user retrigger) to see
- * the result.
+ * POST /api/sightings/{id}/photos — add a photo to an existing sighting.
+ * Triggers identification server-side after commit (fire-and-forget on the
+ * backend) — callers should refetch the sighting detail to see the result.
  */
-export async function uploadPhoto(
+export function uploadPhoto(
 	sightingId: string,
-	file: File | Blob,
-	opts: { takenAt?: string; lat?: number; lon?: number } = {},
-	options: RequestOptions = {}
+	file: File,
+	callbacks: UploadCallbacks = {}
 ): Promise<Photo> {
-	const url = `${API_BASE_URL}/api/sightings/${encodeURIComponent(sightingId)}/photos`;
-	const form = new FormData();
-	form.append('photo', file, file instanceof File ? file.name : 'photo.jpg');
-	if (opts.takenAt !== undefined) form.append('taken_at', opts.takenAt);
-	if (opts.lat !== undefined) form.append('lat', String(opts.lat));
-	if (opts.lon !== undefined) form.append('lon', String(opts.lon));
+	return postPhoto<Photo>(
+		`/api/sightings/${encodeURIComponent(sightingId)}/photos`,
+		file,
+		callbacks
+	);
+}
 
-	let response: Response;
-	try {
-		response = await fetch(url, {
-			method: 'POST',
-			credentials: 'include',
-			headers: {
-				Accept: 'application/json',
-				...authHeaders(),
-				...options.headers
-			},
-			body: form,
-			signal: timeoutSignal(options.signal, options.timeoutMs ?? UPLOAD_TIMEOUT_MS)
-		});
-	} catch (cause) {
-		throw new ApiError(
-			describeFetchFailure('POST', url, cause),
-			0,
-			cause instanceof Error ? cause.message : cause
-		);
-	}
+/** A photo uploaded before its sighting exists. */
+export interface StagedPhoto {
+	id: string;
+	width: number;
+	height: number;
+	created_at: string;
+}
 
-	const contentType = response.headers.get('content-type') ?? '';
-	const isJson = contentType.includes('application/json');
-	const payload = isJson ? await response.json().catch(() => undefined) : undefined;
+/** POST /api/staged-photos — upload ahead of creating the sighting. Unclaimed
+ * photos are dropped server-side after a day. */
+export function uploadStagedPhoto(
+	file: File,
+	callbacks: UploadCallbacks = {}
+): Promise<StagedPhoto> {
+	return postPhoto<StagedPhoto>('/api/staged-photos', file, callbacks);
+}
 
-	if (!response.ok) {
-		const message =
-			(isJson && payload && typeof payload === 'object' && 'message' in payload
-				? String((payload as Record<string, unknown>).message)
-				: undefined) ?? `Request failed with status ${response.status}`;
-		throw new ApiError(message, response.status, payload);
-	}
-
-	return payload as Photo;
+/** DELETE /api/staged-photos/{id} — discard an unclaimed staged photo. */
+export function deleteStagedPhoto(id: string): Promise<void> {
+	return request<void>('DELETE', `/api/staged-photos/${encodeURIComponent(id)}`);
 }
 
 /**

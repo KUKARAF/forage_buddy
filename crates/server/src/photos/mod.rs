@@ -7,11 +7,16 @@
 //! means the stored `content_type` is always `image/jpeg` regardless of the
 //! format the client uploaded.
 //!
-//! Owns migration `0003_photos.sql` (`photos`).
+//! Owns migrations `0003_photos.sql` (`photos`) and
+//! `0015_staged_photos.sql` (`staged_photos`: photos uploaded before their
+//! sighting exists, claimed by `POST /api/sightings`).
 //!
 //! Routes (all require auth, ownership scoped to the caller):
 //!   - `POST /api/sightings/{id}/photos` — multipart upload (`photo` field
 //!     required; optional `taken_at`, RFC3339)
+//!   - `POST /api/staged-photos` — multipart upload (`photo` field) with no
+//!     sighting yet; returns an id to pass as `staged_photo_ids` later
+//!   - `DELETE /api/staged-photos/{id}` — discard an unclaimed staged photo
 //!   - `GET  /api/photos/{id}/file` — stream the stored (already-downscaled)
 //!     image bytes back, with the correct `Content-Type`
 //!
@@ -23,16 +28,16 @@
 //! them don't break. See the final report for this simplification.
 
 use axum::extract::{Multipart, Path, State};
-use axum::http::header;
+use axum::http::{header, StatusCode};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{get, post};
+use axum::routing::{delete, get, post};
 use axum::{Json, Router};
 use image::codecs::jpeg::JpegEncoder;
 use image::imageops::FilterType;
 use serde::Serialize;
-use sqlx::SqlitePool;
+use sqlx::{SqliteConnection, SqlitePool};
 use time::format_description::well_known::Rfc3339;
-use time::OffsetDateTime;
+use time::{Duration, OffsetDateTime};
 use uuid::Uuid;
 
 use crate::auth::session::RequireAuth;
@@ -46,6 +51,14 @@ const MAX_DIMENSION: u32 = 2000;
 
 /// JPEG re-encode quality for stored photos.
 const JPEG_QUALITY: u8 = 85;
+
+/// Subdirectory of `Config::photo_dir` holding photos uploaded through
+/// staging. Claiming a photo leaves its file here, so a claim is purely a DB
+/// transaction and can't half-fail on a file move.
+const STAGED_DIR: &str = "staged";
+
+/// How long an unclaimed staged photo is kept.
+const STAGED_TTL: Duration = Duration::hours(24);
 
 /// One `photos` row as returned to clients. Never includes the on-disk
 /// `file_path` — the frontend fetches bytes via `GET /api/photos/{id}/file`.
@@ -155,6 +168,25 @@ fn process_image(bytes: &[u8]) -> AppResult<(Vec<u8>, u32, u32)> {
     Ok((out, img.width(), img.height()))
 }
 
+/// [`process_image`] on the blocking pool: decoding and resizing a phone
+/// photo is CPU-heavy, and several uploads now arrive in parallel.
+async fn process_image_blocking(bytes: Vec<u8>) -> AppResult<(Vec<u8>, u32, u32)> {
+    tokio::task::spawn_blocking(move || process_image(&bytes))
+        .await
+        .map_err(|e| AppError::Internal(e.into()))?
+}
+
+async fn write_photo_file(path: &std::path::Path, bytes: &[u8]) -> AppResult<()> {
+    if let Some(parent) = path.parent() {
+        tokio::fs::create_dir_all(parent)
+            .await
+            .map_err(|e| AppError::Internal(e.into()))?;
+    }
+    tokio::fs::write(path, bytes)
+        .await
+        .map_err(|e| AppError::Internal(e.into()))
+}
+
 /// Full path on disk for a stored photo.
 fn photo_path(config: &Config, sighting_id: &str, photo_id: &str) -> std::path::PathBuf {
     std::path::Path::new(&config.photo_dir)
@@ -184,26 +216,16 @@ async fn store_photo(
     let now = now_rfc3339()?;
 
     let on_disk = photo_path(config, sighting_id, &photo_id);
-    if let Some(parent) = on_disk.parent() {
-        tokio::fs::create_dir_all(parent)
-            .await
-            .map_err(|e| AppError::Internal(e.into()))?;
-    }
-    tokio::fs::write(&on_disk, jpeg_bytes)
-        .await
-        .map_err(|e| AppError::Internal(e.into()))?;
-
-    let (count,): (i64,) = sqlx::query_as("SELECT COUNT(*) FROM photos WHERE sighting_id = ?")
-        .bind(sighting_id)
-        .fetch_one(pool)
-        .await
-        .map_err(|e| AppError::Internal(e.into()))?;
+    write_photo_file(&on_disk, jpeg_bytes).await?;
 
     let relative = relative_photo_path(sighting_id, &photo_id);
+    // `sort_order` is computed inside the INSERT so parallel uploads to the
+    // same sighting can't read the same count.
     sqlx::query(
         "INSERT INTO photos \
              (id, sighting_id, file_path, content_type, width, height, taken_at, sort_order, created_at) \
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+         VALUES (?, ?, ?, ?, ?, ?, ?, \
+                 (SELECT COUNT(*) FROM photos WHERE sighting_id = ?), ?)",
     )
     .bind(&photo_id)
     .bind(sighting_id)
@@ -212,7 +234,7 @@ async fn store_photo(
     .bind(i64::from(width))
     .bind(i64::from(height))
     .bind(taken_at)
-    .bind(count)
+    .bind(sighting_id)
     .bind(&now)
     .execute(pool)
     .await
@@ -221,6 +243,146 @@ async fn store_photo(
     fetch_photo(pool, &photo_id)
         .await?
         .ok_or(AppError::NotFound)
+}
+
+// --- Staged photos -------------------------------------------------------------
+
+/// A photo uploaded ahead of its sighting.
+#[derive(Debug, Clone, Serialize, sqlx::FromRow)]
+pub struct StagedPhotoView {
+    pub id: String,
+    pub width: i64,
+    pub height: i64,
+    pub created_at: String,
+}
+
+async fn stage_photo(
+    pool: &SqlitePool,
+    config: &Config,
+    user_id: &str,
+    jpeg_bytes: &[u8],
+    width: u32,
+    height: u32,
+) -> AppResult<StagedPhotoView> {
+    let staged = StagedPhotoView {
+        id: Uuid::new_v4().to_string(),
+        width: i64::from(width),
+        height: i64::from(height),
+        created_at: now_rfc3339()?,
+    };
+    write_photo_file(&photo_path(config, STAGED_DIR, &staged.id), jpeg_bytes).await?;
+
+    sqlx::query(
+        "INSERT INTO staged_photos (id, user_id, file_path, width, height, created_at) \
+         VALUES (?, ?, ?, ?, ?, ?)",
+    )
+    .bind(&staged.id)
+    .bind(user_id)
+    .bind(relative_photo_path(STAGED_DIR, &staged.id))
+    .bind(staged.width)
+    .bind(staged.height)
+    .bind(&staged.created_at)
+    .execute(pool)
+    .await
+    .map_err(|e| AppError::Internal(e.into()))?;
+
+    Ok(staged)
+}
+
+/// Move staged photos onto a sighting, in the order given. Runs on the
+/// caller's transaction so the sighting and its photos appear together or not
+/// at all. An id that is unknown, expired, already claimed or owned by
+/// someone else fails the whole claim.
+pub(crate) async fn claim_staged(
+    conn: &mut SqliteConnection,
+    user_id: &str,
+    sighting_id: &str,
+    staged_ids: &[String],
+    taken_at: &str,
+) -> AppResult<()> {
+    let now = now_rfc3339()?;
+    for (sort_order, id) in (0_i64..).zip(staged_ids) {
+        let claimed: Vec<(String, i64, i64)> = sqlx::query_as(
+            "DELETE FROM staged_photos WHERE id = ? AND user_id = ? \
+             RETURNING file_path, width, height",
+        )
+        .bind(id)
+        .bind(user_id)
+        .fetch_all(&mut *conn)
+        .await
+        .map_err(|e| AppError::Internal(e.into()))?;
+        let Some((file_path, width, height)) = claimed.into_iter().next() else {
+            return Err(AppError::BadRequest(
+                "an uploaded photo has expired or already belongs to a sighting; \
+                 check your sightings, then add the photo again if it's missing"
+                    .to_string(),
+            ));
+        };
+        sqlx::query(
+            "INSERT INTO photos \
+                 (id, sighting_id, file_path, content_type, width, height, taken_at, sort_order, created_at) \
+             VALUES (?, ?, ?, 'image/jpeg', ?, ?, ?, ?, ?)",
+        )
+        .bind(id)
+        .bind(sighting_id)
+        .bind(&file_path)
+        .bind(width)
+        .bind(height)
+        .bind(taken_at)
+        .bind(sort_order)
+        .bind(&now)
+        .execute(&mut *conn)
+        .await
+        .map_err(|e| AppError::Internal(e.into()))?;
+    }
+    Ok(())
+}
+
+/// Best-effort file removal; the DB row is already gone, so a failure only
+/// leaks a file.
+async fn remove_photo_file(config: &Config, relative: &str) {
+    let path = std::path::Path::new(&config.photo_dir).join(relative);
+    if let Err(e) = tokio::fs::remove_file(&path).await {
+        tracing::warn!(error = %e, path = %path.display(), "could not remove staged photo file");
+    }
+}
+
+/// Delete an unclaimed staged photo. A no-op if it is already gone.
+async fn discard_staged(
+    pool: &SqlitePool,
+    config: &Config,
+    user_id: &str,
+    id: &str,
+) -> AppResult<()> {
+    let removed: Vec<(String,)> = sqlx::query_as(
+        "DELETE FROM staged_photos WHERE id = ? AND user_id = ? RETURNING file_path",
+    )
+    .bind(id)
+    .bind(user_id)
+    .fetch_all(pool)
+    .await
+    .map_err(|e| AppError::Internal(e.into()))?;
+    for (file_path,) in removed {
+        remove_photo_file(config, &file_path).await;
+    }
+    Ok(())
+}
+
+/// Drop staged photos older than [`STAGED_TTL`] (the form was abandoned).
+async fn purge_expired_staged(pool: &SqlitePool, config: &Config) -> AppResult<()> {
+    let cutoff = (OffsetDateTime::now_utc() - STAGED_TTL)
+        .format(&Rfc3339)
+        .map_err(|e| AppError::Internal(e.into()))?;
+    let removed: Vec<(String,)> =
+        sqlx::query_as("DELETE FROM staged_photos WHERE created_at < ? RETURNING file_path")
+            .bind(cutoff)
+            .fetch_all(pool)
+            .await
+            .map_err(|e| AppError::Internal(e.into()))?;
+    for (file_path,) in removed {
+        remove_photo_file(config, &file_path).await;
+    }
+    Ok(())
 }
 
 /// Load a photo's bytes from disk, scoped to `user_id` via its parent
@@ -285,18 +447,13 @@ pub async fn on_photo_uploaded(state: AppState, sighting_id: String) {
     }
 }
 
-/// `POST /api/sightings/{id}/photos` — multipart upload. Field `photo` is
-/// the image file (required); optional field `taken_at` (RFC3339, defaults
-/// to now) overrides the capture time. `lat`/`lon` fields are accepted but
-/// ignored (see module docs: the schema has no per-photo location column).
-async fn upload_photo(
-    State(state): State<AppState>,
-    RequireAuth(user_id): RequireAuth,
-    Path(sighting_id): Path<String>,
+/// Read an upload form: the required, size-capped `photo` file plus the
+/// optional raw `taken_at` text. `lat`/`lon` (and anything else) are ignored
+/// (see module docs).
+async fn read_upload_form(
     mut multipart: Multipart,
-) -> AppResult<Json<PhotoView>> {
-    verify_sighting_owner(&state.db, &user_id, &sighting_id).await?;
-
+    max_photo_bytes: usize,
+) -> AppResult<(Vec<u8>, Option<String>)> {
     let mut photo_bytes: Option<Vec<u8>> = None;
     let mut taken_at: Option<String> = None;
 
@@ -311,7 +468,7 @@ async fn upload_photo(
                 let bytes = field.bytes().await.map_err(|e| {
                     AppError::BadRequest(format!("failed to read photo field: {e}"))
                 })?;
-                if bytes.len() > state.config.max_photo_bytes {
+                if bytes.len() > max_photo_bytes {
                     return Err(AppError::PayloadTooLarge);
                 }
                 photo_bytes = Some(bytes.to_vec());
@@ -340,6 +497,56 @@ async fn upload_photo(
         return Err(AppError::BadRequest("empty photo upload".to_string()));
     }
 
+    Ok((photo_bytes, taken_at))
+}
+
+/// `POST /api/staged-photos` — upload a photo whose sighting doesn't exist
+/// yet, so the client can start as soon as the photo is picked.
+async fn upload_staged_photo(
+    State(state): State<AppState>,
+    RequireAuth(user_id): RequireAuth,
+    multipart: Multipart,
+) -> AppResult<Json<StagedPhotoView>> {
+    let (photo_bytes, _) = read_upload_form(multipart, state.config.max_photo_bytes).await?;
+    let (jpeg_bytes, width, height) = process_image_blocking(photo_bytes).await?;
+    if let Err(e) = purge_expired_staged(&state.db, &state.config).await {
+        tracing::warn!(error = ?e, "purging expired staged photos failed");
+    }
+    let staged = stage_photo(
+        &state.db,
+        &state.config,
+        &user_id,
+        &jpeg_bytes,
+        width,
+        height,
+    )
+    .await?;
+    Ok(Json(staged))
+}
+
+/// `DELETE /api/staged-photos/{id}` — idempotent.
+async fn delete_staged_photo(
+    State(state): State<AppState>,
+    RequireAuth(user_id): RequireAuth,
+    Path(id): Path<String>,
+) -> AppResult<StatusCode> {
+    discard_staged(&state.db, &state.config, &user_id, &id).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+/// `POST /api/sightings/{id}/photos` — multipart upload. Field `photo` is
+/// the image file (required); optional field `taken_at` (RFC3339, defaults
+/// to now) overrides the capture time.
+async fn upload_photo(
+    State(state): State<AppState>,
+    RequireAuth(user_id): RequireAuth,
+    Path(sighting_id): Path<String>,
+    multipart: Multipart,
+) -> AppResult<Json<PhotoView>> {
+    verify_sighting_owner(&state.db, &user_id, &sighting_id).await?;
+
+    let (photo_bytes, taken_at) = read_upload_form(multipart, state.config.max_photo_bytes).await?;
+
     let taken_at = match taken_at {
         Some(raw) => {
             OffsetDateTime::parse(&raw, &Rfc3339)
@@ -349,7 +556,7 @@ async fn upload_photo(
         None => now_rfc3339()?,
     };
 
-    let (jpeg_bytes, width, height) = process_image(&photo_bytes)?;
+    let (jpeg_bytes, width, height) = process_image_blocking(photo_bytes).await?;
 
     let created = store_photo(
         &state.db,
@@ -384,8 +591,17 @@ async fn get_photo_file(
 
 pub fn router() -> Router<AppState> {
     Router::new()
-        .route("/api/sightings/{id}/photos", post(upload_photo))
         .route("/api/photos/{id}/file", get(get_photo_file))
+        .route("/api/staged-photos/{id}", delete(delete_staged_photo))
+}
+
+/// The routes that receive photo bytes, kept apart so `routes.rs` can give
+/// them a longer timeout: the clock includes the time a slow phone
+/// connection needs to send the body.
+pub fn upload_router() -> Router<AppState> {
+    Router::new()
+        .route("/api/sightings/{id}/photos", post(upload_photo))
+        .route("/api/staged-photos", post(upload_staged_photo))
 }
 
 #[cfg(test)]
@@ -603,5 +819,99 @@ mod tests {
         verify_sighting_owner(&pool, "owner", "s1")
             .await
             .expect("owner is accepted");
+    }
+
+    #[tokio::test]
+    async fn claiming_staged_photos_keeps_order_and_serves_the_same_file() {
+        let (dir, pool) = test_pool().await;
+        insert_sighting(&pool, "s1", "u1").await;
+        let config = test_config(&dir);
+        let (jpeg, w, h) = process_image(&tiny_png()).expect("process");
+        let a = stage_photo(&pool, &config, "u1", &jpeg, w, h)
+            .await
+            .expect("a");
+        let b = stage_photo(&pool, &config, "u1", &jpeg, w, h)
+            .await
+            .expect("b");
+
+        // Selection order wins over upload order.
+        let ids = vec![b.id.clone(), a.id.clone()];
+        let mut tx = pool.begin().await.expect("begin");
+        claim_staged(&mut tx, "u1", "s1", &ids, "2026-02-01T00:00:00Z")
+            .await
+            .expect("claim");
+        tx.commit().await.expect("commit");
+
+        let listed = list_for_sighting(&pool, "s1").await.expect("list");
+        let listed_ids: Vec<String> = listed.into_iter().map(|p| p.id).collect();
+        assert_eq!(listed_ids, ids);
+        let (_, bytes) = load_photo_file(&pool, &config, "u1", &a.id)
+            .await
+            .expect("load");
+        assert_eq!(bytes, jpeg);
+
+        // Discarding after the claim must not delete the sighting's file.
+        discard_staged(&pool, &config, "u1", &a.id)
+            .await
+            .expect("no-op");
+        load_photo_file(&pool, &config, "u1", &a.id)
+            .await
+            .expect("still there");
+
+        // A second claim of the same photo is refused.
+        let mut tx = pool.begin().await.expect("begin");
+        let err = claim_staged(&mut tx, "u1", "s1", &ids, "2026-02-01T00:00:00Z")
+            .await
+            .expect_err("already claimed");
+        assert!(matches!(err, AppError::BadRequest(_)));
+    }
+
+    #[tokio::test]
+    async fn another_user_cannot_claim_or_discard_a_staged_photo() {
+        let (dir, pool) = test_pool().await;
+        insert_sighting(&pool, "s1", "u1").await;
+        let config = test_config(&dir);
+        let (jpeg, w, h) = process_image(&tiny_png()).expect("process");
+        let staged = stage_photo(&pool, &config, "u1", &jpeg, w, h)
+            .await
+            .expect("stage");
+        let ids = [staged.id.clone()];
+
+        discard_staged(&pool, &config, "intruder", &staged.id)
+            .await
+            .expect("no-op");
+        let mut tx = pool.begin().await.expect("begin");
+        claim_staged(&mut tx, "intruder", "s1", &ids, "2026-02-01T00:00:00Z")
+            .await
+            .expect_err("not theirs");
+        drop(tx);
+
+        let mut tx = pool.begin().await.expect("begin");
+        claim_staged(&mut tx, "u1", "s1", &ids, "2026-02-01T00:00:00Z")
+            .await
+            .expect("owner can still claim");
+    }
+
+    #[tokio::test]
+    async fn purge_removes_only_expired_staged_photos() {
+        let (dir, pool) = test_pool().await;
+        let config = test_config(&dir);
+        let (jpeg, w, h) = process_image(&tiny_png()).expect("process");
+        let old = stage_photo(&pool, &config, "u1", &jpeg, w, h)
+            .await
+            .expect("old");
+        let fresh = stage_photo(&pool, &config, "u1", &jpeg, w, h)
+            .await
+            .expect("fresh");
+        sqlx::query("UPDATE staged_photos SET created_at = '2026-01-01T00:00:00Z' WHERE id = ?")
+            .bind(&old.id)
+            .execute(&pool)
+            .await
+            .expect("backdate");
+
+        purge_expired_staged(&pool, &config).await.expect("purge");
+
+        assert!(!photo_path(&config, STAGED_DIR, &old.id).exists());
+        assert!(photo_path(&config, STAGED_DIR, &fresh.id).exists());
     }
 }

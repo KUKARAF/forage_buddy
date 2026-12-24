@@ -116,6 +116,8 @@ header), which overrides these defaults per-gatherer and persists in the
   (sighting + photos + latest identification, one aggregate view) ·
   `PATCH /api/sightings/{id}`
 - **Photos:** `POST /api/sightings/{id}/photos` (multipart, field `photo`) ·
+  `POST /api/staged-photos` (upload before the sighting exists; pass the ids as
+  `staged_photo_ids` when creating it) · `DELETE /api/staged-photos/{id}` ·
   `GET /api/photos/{id}/file`
 - **Identification:** `GET /api/sightings/{id}/identification` (history) ·
   `POST /api/sightings/{id}/identification` (manual re-run/retry)

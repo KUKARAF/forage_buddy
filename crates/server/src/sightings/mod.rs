@@ -11,7 +11,8 @@
 //! Routes (all require auth, scoped to the caller's own `user_id` — a
 //! sighting owned by someone else 404s rather than 403s, so existence is
 //! never leaked):
-//!   - `POST  /api/sightings`      create a sighting (status `open`)
+//!   - `POST  /api/sightings`      create a sighting (status `open`), optionally
+//!     claiming already-uploaded photos via `staged_photo_ids`
 //!   - `GET   /api/sightings`      list the caller's sightings, newest first
 //!   - `GET   /api/sightings/{id}` sighting + photos + latest identification
 //!   - `PATCH /api/sightings/{id}` update `notes`/`status`
@@ -208,6 +209,9 @@ struct CreateSightingReq {
     observed_at: String,
     #[serde(default)]
     notes: Option<String>,
+    /// Photos already uploaded through `POST /api/staged-photos`, in order.
+    #[serde(default)]
+    staged_photo_ids: Vec<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -255,8 +259,9 @@ async fn owned_sighting(pool: &SqlitePool, user_id: &str, id: &str) -> AppResult
     Ok(sighting)
 }
 
+/// Insert a sighting together with any staged photos, atomically.
 #[allow(clippy::too_many_arguments)]
-async fn insert_sighting(
+async fn insert_sighting_with_photos(
     pool: &SqlitePool,
     user_id: &str,
     lat: Option<f64>,
@@ -265,6 +270,7 @@ async fn insert_sighting(
     place_label: Option<&str>,
     observed_at: &str,
     notes: Option<&str>,
+    staged_photo_ids: &[String],
 ) -> AppResult<Sighting> {
     let observed_at = observed_at.trim();
     if observed_at.is_empty() {
@@ -275,6 +281,10 @@ async fn insert_sighting(
 
     let id = Uuid::new_v4().to_string();
     let now = now_rfc3339()?;
+    let mut tx = pool
+        .begin()
+        .await
+        .map_err(|e| AppError::Internal(e.into()))?;
     sqlx::query(
         "INSERT INTO sightings \
              (id, user_id, status, lat, lon, location_accuracy_m, place_label, observed_at, \
@@ -292,9 +302,13 @@ async fn insert_sighting(
     .bind(notes)
     .bind(&now)
     .bind(&now)
-    .execute(pool)
+    .execute(&mut *tx)
     .await
     .map_err(|e| AppError::Internal(e.into()))?;
+    crate::photos::claim_staged(&mut tx, user_id, &id, staged_photo_ids, observed_at).await?;
+    tx.commit()
+        .await
+        .map_err(|e| AppError::Internal(e.into()))?;
 
     fetch_sighting(pool, &id).await?.ok_or(AppError::NotFound)
 }
@@ -383,7 +397,7 @@ async fn create_sighting(
 ) -> AppResult<Json<Sighting>> {
     let place_label = normalize(body.place_label);
     let notes = normalize(body.notes);
-    let sighting = insert_sighting(
+    let sighting = insert_sighting_with_photos(
         &state.db,
         &user_id,
         body.lat,
@@ -392,8 +406,16 @@ async fn create_sighting(
         place_label.as_deref(),
         &body.observed_at,
         notes.as_deref(),
+        &body.staged_photo_ids,
     )
     .await?;
+    // One identification run covering every photo, in the background.
+    if !body.staged_photo_ids.is_empty() {
+        tokio::spawn(crate::photos::on_photo_uploaded(
+            state.clone(),
+            sighting.id.clone(),
+        ));
+    }
     Ok(Json(sighting))
 }
 
@@ -435,6 +457,53 @@ pub fn router() -> Router<AppState> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[allow(clippy::too_many_arguments)]
+    async fn insert_sighting(
+        pool: &SqlitePool,
+        user_id: &str,
+        lat: Option<f64>,
+        lon: Option<f64>,
+        accuracy: Option<f64>,
+        place_label: Option<&str>,
+        observed_at: &str,
+        notes: Option<&str>,
+    ) -> AppResult<Sighting> {
+        insert_sighting_with_photos(
+            pool,
+            user_id,
+            lat,
+            lon,
+            accuracy,
+            place_label,
+            observed_at,
+            notes,
+            &[],
+        )
+        .await
+    }
+
+    #[tokio::test]
+    async fn a_missing_staged_photo_leaves_no_sighting_behind() {
+        let (_dir, pool) = test_pool().await;
+        insert_sighting_with_photos(
+            &pool,
+            "u1",
+            None,
+            None,
+            None,
+            None,
+            "2026-03-01T10:00:00Z",
+            None,
+            &["gone".to_string()],
+        )
+        .await
+        .expect_err("unknown staged photo");
+        assert!(list_sightings_for(&pool, "u1")
+            .await
+            .expect("list")
+            .is_empty());
+    }
 
     #[test]
     fn top_candidate_species_picks_the_first_entry() {

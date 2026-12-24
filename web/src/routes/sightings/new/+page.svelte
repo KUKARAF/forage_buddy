@@ -2,45 +2,40 @@
 	import { onDestroy, onMount } from 'svelte';
 	import { goto } from '$app/navigation';
 	import { resolve } from '$app/paths';
-	import { createSighting, uploadPhoto, ApiError } from '$lib/api/client';
+	import { createSighting, uploadStagedPhoto, deleteStagedPhoto, ApiError } from '$lib/api/client';
 	import { IS_APP } from '$lib/api/deviceToken';
 	import { getCurrentLocation, GeolocationError, type GeoResult } from '$lib/app/geolocation';
 	import { datetimeLocalToRfc3339, nowAsDatetimeLocal } from '$lib/format';
+	import { UploadQueue } from '$lib/uploadQueue.svelte';
+	import UploadTile from '$lib/components/UploadTile.svelte';
 	import CameraCapture from '$lib/components/CameraCapture.svelte';
 
-	interface PendingPhoto {
-		id: string;
-		file: File;
-		url: string;
-	}
-
-	// Queued photos, to be uploaded one-by-one (sequentially, not in parallel —
-	// each upload triggers a full triage LLM call server-side; sequential keeps
-	// load predictable) right after the sighting itself is created.
-	let pendingPhotos = $state<PendingPhoto[]>([]);
+	// Photos start uploading as soon as they're picked, before the sighting
+	// exists; creating it then just attaches them.
+	const uploads = new UploadQueue(uploadStagedPhoto);
 	let location = $state<GeoResult | null>(null);
 	let locating = $state(false);
 	let locationError = $state<string | null>(null);
 	let observedAt = $state(nowAsDatetimeLocal());
 	let notes = $state('');
 	let submitting = $state(false);
+	// Create was tapped while photos were still uploading: hold on, and finish
+	// the job once they're in.
+	let waitingForUploads = $state(false);
 	let submitError = $state<string | null>(null);
 
 	let cameraOpen = $state(false);
 	let cameraUnavailableMessage = $state<string | null>(null);
 	let galleryInput: HTMLInputElement | undefined = $state();
 
-	function addFiles(files: File[]) {
-		for (const file of files) {
-			pendingPhotos.push({ id: crypto.randomUUID(), file, url: URL.createObjectURL(file) });
-		}
+	function discardStaged(photoId: string) {
+		// Best effort — the server drops unclaimed photos on its own anyway.
+		deleteStagedPhoto(photoId).catch(() => {});
 	}
 
-	function removePendingPhoto(id: string) {
-		const idx = pendingPhotos.findIndex((p) => p.id === id);
-		if (idx === -1) return;
-		URL.revokeObjectURL(pendingPhotos[idx].url);
-		pendingPhotos.splice(idx, 1);
+	function removePhoto(id: string) {
+		const photoId = uploads.remove(id);
+		if (photoId !== null) discardStaged(photoId);
 	}
 
 	// There is no reliable in-app camera on Android today: the WebView's
@@ -60,7 +55,7 @@
 
 	function onCameraDone(files: File[]) {
 		cameraOpen = false;
-		addFiles(files);
+		uploads.add(files);
 	}
 
 	function onCameraCancel() {
@@ -77,11 +72,13 @@
 		const input = e.currentTarget as HTMLInputElement;
 		const files = input.files ? Array.from(input.files) : [];
 		input.value = '';
-		addFiles(files);
+		uploads.add(files);
 	}
 
+	let created = false;
 	onDestroy(() => {
-		for (const photo of pendingPhotos) URL.revokeObjectURL(photo.url);
+		const photoIds = uploads.clear();
+		if (!created) photoIds.forEach(discardStaged);
 	});
 
 	async function useMyLocation() {
@@ -111,26 +108,37 @@
 		locationError = null;
 	}
 
-	async function submit() {
-		if (pendingPhotos.length === 0) {
+	function submit() {
+		submitError = null;
+		if (uploads.items.length === 0) {
 			submitError = 'Add a photo to continue — triage needs at least one.';
 			return;
 		}
+		waitingForUploads = true;
+	}
+
+	$effect(() => {
+		if (!waitingForUploads || uploads.busy) return;
+		waitingForUploads = false;
+		if (uploads.failedCount > 0) {
+			submitError = "Some photos didn't upload — retry or remove them, then create the sighting.";
+		} else if (uploads.items.length > 0) {
+			void create();
+		}
+	});
+
+	async function create() {
 		submitting = true;
-		submitError = null;
 		try {
-			const observedAtRfc3339 = datetimeLocalToRfc3339(observedAt);
 			const sighting = await createSighting({
 				lat: location?.lat,
 				lon: location?.lon,
 				location_accuracy_m: location?.accuracyM ?? undefined,
-				observed_at: observedAtRfc3339,
-				notes: notes.trim() ? notes.trim() : undefined
+				observed_at: datetimeLocalToRfc3339(observedAt),
+				notes: notes.trim() ? notes.trim() : undefined,
+				staged_photo_ids: uploads.items.map((i) => i.photoId).filter((id) => id !== null)
 			});
-			// Sequential on purpose — see the comment on `pendingPhotos` above.
-			for (const photo of pendingPhotos) {
-				await uploadPhoto(sighting.id, photo.file, { takenAt: observedAtRfc3339 });
-			}
+			created = true;
 			await goto(resolve('/sightings/[id]', { id: sighting.id }));
 		} catch (err) {
 			submitError = err instanceof ApiError ? err.message : 'Could not create the sighting.';
@@ -158,35 +166,42 @@
 	<div class="field">
 		<span class="field-label">Photos</span>
 
-		{#if pendingPhotos.length > 0}
+		{#if uploads.items.length > 0}
 			<div class="photo-grid">
-				{#each pendingPhotos as photo (photo.id)}
-					<div class="photo-thumb">
-						<img src={photo.url} alt="Queued specimen" />
-						<button
-							type="button"
-							class="thumb-remove"
-							onclick={() => removePendingPhoto(photo.id)}
-							aria-label="Remove this photo"
-						>
-							✕
-						</button>
-					</div>
+				{#each uploads.items as item (item.id)}
+					<UploadTile
+						{item}
+						disabled={submitting}
+						onremove={() => removePhoto(item.id)}
+						onretry={() => uploads.retry(item.id)}
+					/>
 				{/each}
 			</div>
 		{/if}
 
 		<div class="capture-actions">
 			{#if !IS_APP}
-				<button type="button" class="btn" onclick={openCamera}>📷 Take a photo</button>
-				<button type="button" class="btn secondary" onclick={() => galleryInput?.click()}>
+				<button type="button" class="btn" disabled={submitting} onclick={openCamera}
+					>📷 Take a photo</button
+				>
+				<button
+					type="button"
+					class="btn secondary"
+					disabled={submitting}
+					onclick={() => galleryInput?.click()}
+				>
 					🖼️ Choose photo(s)
 				</button>
 			{:else}
 				<!-- No in-app camera on Android today (see the openCamera comment) —
 				     one honest action: take the photo with your camera app, then
 				     pick it here. -->
-				<button type="button" class="btn" onclick={() => galleryInput?.click()}>
+				<button
+					type="button"
+					class="btn"
+					disabled={submitting}
+					onclick={() => galleryInput?.click()}
+				>
 					📷 Add photo(s)
 				</button>
 			{/if}
@@ -245,8 +260,14 @@
 		<p class="error-text">{submitError}</p>
 	{/if}
 
-	<button class="btn" type="submit" disabled={submitting}>
-		{submitting ? 'Creating…' : 'Create sighting'}
+	<button class="btn" type="submit" disabled={submitting || waitingForUploads}>
+		{#if submitting}
+			Creating…
+		{:else if waitingForUploads}
+			Finishing uploads ({uploads.doneCount}/{uploads.items.length})…
+		{:else}
+			Create sighting
+		{/if}
 	</button>
 </form>
 
@@ -272,39 +293,6 @@
 		gap: 10px;
 		margin-bottom: 12px;
 	}
-	.photo-thumb {
-		position: relative;
-		aspect-ratio: 1;
-		border-radius: var(--radius-card);
-		overflow: hidden;
-		border: 1px solid var(--line);
-		background: var(--tag-bg);
-	}
-	.photo-thumb img {
-		width: 100%;
-		height: 100%;
-		object-fit: cover;
-		display: block;
-	}
-	.thumb-remove {
-		position: absolute;
-		top: 6px;
-		right: 6px;
-		width: 26px;
-		height: 26px;
-		min-height: 0;
-		border-radius: 999px;
-		border: none;
-		background: var(--red);
-		color: var(--btn-ink);
-		font-size: 13px;
-		line-height: 1;
-		display: flex;
-		align-items: center;
-		justify-content: center;
-		padding: 0;
-	}
-
 	.capture-actions {
 		display: flex;
 		gap: 10px;

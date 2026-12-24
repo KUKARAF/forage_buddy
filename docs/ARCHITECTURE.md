@@ -69,6 +69,7 @@ crates/server/migrations/
   0012_wikipedia_image_url.sql  wikipedia_pages gains image_url (reference photo for gatherer 4)
   0013_model_settings.sql  model_settings table (per-gatherer runtime model overrides)
   0014_species_facts_cache_image_url.sql  species_facts_cache gains wikipedia_image_url
+  0015_staged_photos.sql  staged_photos table (photos uploaded before their sighting exists)
 ```
 
 **On the old `triage`/`deepdive` tables:** this app has real production data,
@@ -169,6 +170,17 @@ CREATE TABLE photos (
     created_at   TEXT NOT NULL
 );
 CREATE INDEX idx_photos_sighting ON photos(sighting_id, sort_order);
+
+-- 0015_staged_photos.sql
+CREATE TABLE staged_photos (
+    id         TEXT PRIMARY KEY,
+    user_id    TEXT NOT NULL REFERENCES users(id),
+    file_path  TEXT NOT NULL,     -- relative to FORAGEBUDDY_PHOTO_DIR
+    width      INTEGER NOT NULL,
+    height     INTEGER NOT NULL,
+    created_at TEXT NOT NULL
+);
+CREATE INDEX idx_staged_photos_created ON staged_photos(created_at);
 
 -- 0004_triage.sql (OLD two-stage flow — kept for history, no longer written to;
 -- see 0011_identification_backfill.sql and the "identification pipeline" section below)
@@ -324,7 +336,8 @@ pub async fn search(db: &SqlitePool, kind: &str, query_vec: &[f32], top_k: usize
 
 ```rust
 // crates/server/src/photos/mod.rs
-pub fn router() -> Router<AppState>;  // POST /api/sightings/{id}/photos (multipart), GET /api/photos/{id}/file
+pub fn router() -> Router<AppState>;         // GET /api/photos/{id}/file, DELETE /api/staged-photos/{id}
+pub fn upload_router() -> Router<AppState>;  // POST /api/sightings/{id}/photos, POST /api/staged-photos (multipart; longer timeout)
 
 /// Called by the upload handler after the file is persisted and the row
 /// inserted. Fire-and-forget from the HTTP handler's point of view: spawn
@@ -372,12 +385,14 @@ app's scale.
 
 - `GET /health` · OIDC `/auth/login|/auth/callback|/auth/logout|/auth/me`
 - **Sightings:**
-  `POST /api/sightings` `{lat?, lon?, location_accuracy_m?, place_label?, observed_at, notes?}` → sighting
+  `POST /api/sightings` `{lat?, lon?, location_accuracy_m?, place_label?, observed_at, notes?, staged_photo_ids?}` → sighting; attaches the staged photos in the same transaction and runs identification once for all of them
   `GET /api/sightings` → list, newest first
   `GET /api/sightings/{id}` → sighting + its photos + latest identification (one aggregate view — the frontend should need exactly one request to render the detail screen)
   `PATCH /api/sightings/{id}` `{notes?, status?}`
 - **Photos:**
   `POST /api/sightings/{id}/photos` — multipart, field `photo` (+ optional `taken_at`, `lat`, `lon` fields overriding the sighting's own if the user moved between shots); triggers `on_photo_uploaded` after commit
+  `POST /api/staged-photos` — multipart, field `photo`; uploads a photo before its sighting exists (unclaimed ones are purged after 24h)
+  `DELETE /api/staged-photos/{id}` — discard an unclaimed staged photo
   `GET /api/photos/{id}/file` — streams the original image (auth + ownership checked)
 - **Identification:** `GET /api/sightings/{id}/identification` (full history, newest first) · `POST /api/sightings/{id}/identification` (manual re-run/retry, e.g. after notes edited or a prior attempt failed)
 - **Weather:** `GET /api/weather?lat=&lon=` → last 14 days of daily historical weather (`temp_max_c`/`temp_min_c`/`temp_mean_c`/`precipitation_mm`/`rain_mm`/`wind_speed_max_kmh`/`wind_speed_mean_kmh`/`humidity_mean_pct` per day), via `weather::fetch_last_14_days` (Open-Meteo Archive API, no key required). Groundwork for a future season/weather-aware foraging-suggestion feature; not called from the frontend yet.
@@ -491,7 +506,9 @@ still deserialize.
   webview — no native camera plugin needed), geolocation via
   `@tauri-apps/plugin-geolocation` (native) falling back to
   `navigator.geolocation` (web), date/time defaults to now but is editable.
-  Creates the sighting, uploads the first photo, redirects to its detail page.
+  Each photo uploads as soon as it is picked (up to 3 in parallel, each with
+  its own progress ring and retry); "Create" waits for them, creates the
+  sighting with those photos attached, and redirects to its detail page.
 - `/sightings/[id]` — photos at the very top of the page (gallery + an
   always-visible "add more photos" control; re-runs identification
   automatically), then one identification card per top candidate: status,
