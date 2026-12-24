@@ -168,8 +168,7 @@
 		font-size: 12.5px;
 		letter-spacing: 0.01em;
 		padding: 4px 10px;
-		border-radius: 999px;
-		white-space: nowrap;
+		border-radius: 14px;
 	}
 	.visual-match-badge.tone-green {
 		background: var(--green-bg);
@@ -198,20 +197,24 @@
 		margin-top: 4px;
 	}
 	.confusant-chip {
-		display: inline-flex;
-		align-items: center;
+		/* Must wrap, never clip: this is where the safety warning is. */
+		max-width: 100%;
+		overflow-wrap: anywhere;
 		font-size: 12.5px;
-		border-radius: 999px;
+		border-radius: 14px;
 		border: 1px solid var(--line);
 		border-left: 4px solid var(--grey);
 		background: var(--tag-bg);
 		color: inherit;
 		text-decoration: none;
 		padding: 4px 10px;
-		white-space: nowrap;
 	}
-	a.confusant-chip:hover {
-		background: var(--hover-overlay);
+	/* Leaves the background alone, so a hovered (or, on touch, last-tapped)
+	   chip keeps its danger color. */
+	@media (hover: hover) {
+		a.confusant-chip:hover {
+			text-decoration: underline;
+		}
 	}
 	.confusant-chip.level-unknown {
 		border-left-color: var(--grey);
